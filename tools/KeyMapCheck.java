@@ -1,22 +1,21 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 // Copyright (C) 2026 MineAgent
 
-import com.mojang.blaze3d.platform.InputConstants;
+import com.example.mcctl.Keys;
 
 import java.lang.reflect.Field;
 import java.util.Map;
 
 /**
- * Headless check for the key-name layer: every canonical name in {@code Keys} must resolve through
- * {@code InputConstants.getKey}, and the three semantic mouse buttons must resolve too.
+ * Headless check for the key-name layer: every canonical name in {@code Keys} resolves to a GLFW
+ * key code, every alias still resolves, and the semantic mouse buttons round-trip.
  *
- * <p>Minecraft 26.3 stores SDL scancodes in those keys; this test only cares that every name
- * resolves. It needs the mod's compiled classes plus the Minecraft client jar, but never starts
- * the game.</p>
+ * <p>Minecraft 1.21.1 uses GLFW key codes, so {@code Keys} is a plain name -&gt; int table with no
+ * Minecraft dependency. This test therefore needs no game jar at all.</p>
  *
  * <pre>
- * javac -cp build/classes/java/main:&lt;minecraft jar&gt; -d /tmp/keycheck tools/KeyMapCheck.java
- * java -cp /tmp/keycheck:build/classes/java/main:&lt;full runtime classpath&gt; KeyMapCheck
+ * javac --release 21 -encoding UTF-8 -d /tmp/keycheck src/main/java/com/example/mcctl/Keys.java tools/KeyMapCheck.java
+ * java -cp /tmp/keycheck KeyMapCheck
  * </pre>
  */
 public final class KeyMapCheck {
@@ -25,36 +24,53 @@ public final class KeyMapCheck {
 
 	public static void main(String[] args) throws Exception {
 		Class<?> keys = Class.forName("com.example.mcctl.Keys");
-		Field field = keys.getDeclaredField("KEY_ID");
-		field.setAccessible(true);
+		Field canonField = keys.getDeclaredField("CANON");
+		canonField.setAccessible(true);
 		@SuppressWarnings("unchecked")
-		Map<String, String> keyIds = (Map<String, String>) field.get(null);
+		Map<String, Integer> canon = (Map<String, Integer>) canonField.get(null);
 
-		int missing = 0;
-		for (Map.Entry<String, String> entry : keyIds.entrySet()) {
-			InputConstants.Key key = InputConstants.getKey(entry.getValue());
-			if (key == null) {
-				missing++;
-				System.out.println("MISSING " + entry.getKey() + " -> " + entry.getValue());
+		Class<?> aliasClass = Class.forName("com.example.mcctl.Keys");
+		Field aliasField = aliasClass.getDeclaredField("ALIAS");
+		aliasField.setAccessible(true);
+		@SuppressWarnings("unchecked")
+		Map<String, String> aliases = (Map<String, String>) aliasField.get(null);
+
+		int failures = 0;
+		for (Map.Entry<String, Integer> entry : canon.entrySet()) {
+			String canonical = Keys.canonical(entry.getKey());
+			if (!entry.getKey().equals(canonical)) {
+				System.out.println("MISSING canonical " + entry.getKey());
+				failures++;
+				continue;
+			}
+			int code = Keys.code(canonical);
+			if (code != entry.getValue() || code <= 0) {
+				System.out.println("BAD code " + entry.getKey() + " -> " + code);
+				failures++;
 			}
 		}
-
-		int mouseMissing = 0;
+		for (Map.Entry<String, String> entry : aliases.entrySet()) {
+			String canonical = Keys.canonical(entry.getKey());
+			if (canonical == null || !canonical.equals(entry.getValue())) {
+				System.out.println("BAD alias " + entry.getKey() + " -> " + canonical);
+				failures++;
+			}
+		}
 		for (int button = 0; button <= 2; button++) {
-			String id = com.example.mcctl.Keys.mouseId(button);
-			InputConstants.Key key = id == null ? null : InputConstants.getKey(id);
-			if (key == null) {
-				mouseMissing++;
-				System.out.println("MISSING mouse button " + button + " -> " + id);
+			String name = Keys.mouseButtonName(button);
+			if (Keys.mouseButton(name) != button) {
+				System.out.println("BAD mouse button " + button + " -> " + name);
+				failures++;
 			}
 		}
 
-		System.out.println("key names: " + (keyIds.size() - missing) + "/" + keyIds.size()
-				+ ", mouse buttons: " + (3 - mouseMissing) + "/3");
-		System.out.println("samples: W=" + InputConstants.getKey("key.keyboard.w").getValue()
-				+ " ESC=" + InputConstants.getKey("key.keyboard.escape").getValue()
-				+ " mouse_left=" + InputConstants.getKey("key.mouse.left").getValue());
-		if (missing > 0 || mouseMissing > 0) {
+		System.out.println("key names: " + canon.size() + ", aliases: " + aliases.size()
+				+ ", mouse buttons: 3");
+		System.out.println("samples: W=" + Keys.code("W")
+				+ " ESC=" + Keys.code("ESC")
+				+ " F3=" + Keys.code("F3")
+				+ " ENTER=" + Keys.code("ENTER"));
+		if (failures > 0) {
 			System.out.println("KEY MAP CHECK FAILED");
 			System.exit(1);
 		}

@@ -1,5 +1,6 @@
 plugins {
-	id 'net.fabricmc.fabric-loom' version "${loom_version}"
+	id 'java'
+	id 'net.neoforged.moddev' version "${moddev_version}"
 }
 
 version = project.version
@@ -9,45 +10,53 @@ base {
 	archivesName = project.archives_base_name
 }
 
-repositories {
-	mavenCentral()
-}
-
-dependencies {
-	// Minecraft 26.1+ ships unobfuscated (official names), so Loom needs no `mappings` dependency.
-	minecraft "com.mojang:minecraft:${project.minecraft_version}"
-
-	// This mod only needs the loader (no Fabric API dependency).
-	implementation "net.fabricmc:fabric-loader:${project.loader_version}"
-
-	// MGHttpdProvider's registration API (PathHandler + HttpdProvider.register). compileOnly: the
-	// jar must not be bundled, Fabric Loader loads the real one from .minecraft/mods/.
-	// libs/httpdprovider-1.0.jar is copied from the HttpdProvider build (see README).
-	compileOnly files('libs/httpdprovider-1.0.jar')
-}
-
-processResources {
-	def modVersion = project.version
-	inputs.property "version", modVersion
-
-	filesMatching("fabric.mod.json") {
-		expand "version": modVersion
-	}
-}
-
-tasks.withType(JavaCompile).configureEach {
-	it.options.release = 25
-	it.options.encoding = "UTF-8"
-}
-
 java {
-	sourceCompatibility = JavaVersion.VERSION_25
-	targetCompatibility = JavaVersion.VERSION_25
+	// NeoForge 21.1 (Minecraft 1.21.1) runs on Java 21.
+	toolchain {
+		languageVersion = JavaLanguageVersion.of(21)
+	}
 	withSourcesJar()
 }
 
-// Minecraft 26.1+ is unobfuscated, so there is no remapJar step: the plain jar is loadable.
-// If a Loom version does provide remapJar, name it consistently.
-tasks.matching { it.name == 'remapJar' }.configureEach {
-	archiveFileName = "mcctl-${project.version}.jar"
+neoForge {
+	version = project.neoforge_version
+
+	runs {
+		client {
+			client()
+		}
+	}
+
+	mods {
+		"${project.mod_id}" {
+			sourceSet sourceSets.main
+		}
+	}
+}
+
+dependencies {
+	// MGHttpdProvider's registration API (PathHandler + HttpdProvider.register). compileOnly: the
+	// jar must not be bundled, NeoForge loads the real one from mods/.
+	// libs/httpdprovider-1.0.0.jar is copied from the HttpdProvider-port build (see README).
+	compileOnly files('libs/httpdprovider-1.0.0.jar')
+}
+
+tasks.withType(JavaCompile).configureEach {
+	options.release = 21
+	options.encoding = 'UTF-8'
+}
+
+processResources {
+	def props = [
+			mod_id                       : project.mod_id,
+			version                      : project.version,
+			minecraft_version            : project.minecraft_version,
+			minecraft_version_range      : project.minecraft_version_range,
+			neoforge_version             : project.neoforge_version,
+			neoforge_loader_version_range: project.neoforge_loader_version_range,
+	]
+	inputs.properties props
+	filesMatching('META-INF/neoforge.mods.toml') {
+		expand props
+	}
 }

@@ -4,7 +4,8 @@
 package com.example.mcctl;
 
 import com.example.httpd.HttpdProvider;
-import net.fabricmc.api.ClientModInitializer;
+import net.neoforged.api.distmarker.Dist;
+import net.neoforged.fml.common.Mod;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -16,14 +17,15 @@ import org.apache.logging.log4j.Logger;
  * <p>No Minecraft class is touched here - the executor resolves {@code Minecraft.getInstance()}
  * lazily on first use, which keeps startup safe.</p>
  */
-public class McCtlClientMod implements ClientModInitializer {
+@Mod(value = McCtlClientMod.MOD_ID, dist = Dist.CLIENT)
+public final class McCtlClientMod {
+	public static final String MOD_ID = "mcctl";
 	public static final Logger LOG = LogManager.getLogger("mcctl");
 
-	private McInputExecutor executor;
-	private CommandRunner runner;
+	private final McInputExecutor executor;
+	private final CommandRunner runner;
 
-	@Override
-	public void onInitializeClient() {
+	public McCtlClientMod() {
 		executor = new McInputExecutor();
 		runner = new CommandRunner(executor);
 

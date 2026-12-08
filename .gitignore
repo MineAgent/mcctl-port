@@ -3,7 +3,7 @@
 build/
 out/
 
-# ────────────────────────────────────────────── Minecraft dev runs (Loom)
+# ────────────────────────────────────────────── Minecraft dev runs (NeoForge / ModDevGradle)
 run/
 runs/
 logs/

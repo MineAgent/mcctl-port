@@ -1,0 +1,36 @@
+modLoader = "javafml"
+loaderVersion = "${neoforge_loader_version_range}"
+license = "LGPL-3.0-only"
+
+[[mods]]
+modId = "${mod_id}"
+version = "${version}"
+displayName = "mcctl - Client Connect"
+authors = "MineAgent"
+description = '''Client remote control mounted at 127.0.0.1:3420/ctl by MGHttpdProvider that drives the Minecraft client (keyboard, mouse, camera, screenshots) from the command line. GET /ctl/ returns the full manual, POST /ctl/ executes commands.'''
+displayURL = "https://github.com/MineAgent/mcctl"
+issueTrackerURL = "https://github.com/MineAgent/mcctl/issues"
+
+[[mixins]]
+config = "mcctl.mixins.json"
+
+[[dependencies.${mod_id}]]
+modId = "neoforge"
+type = "required"
+versionRange = "[${neoforge_version},)"
+ordering = "NONE"
+side = "CLIENT"
+
+[[dependencies.${mod_id}]]
+modId = "minecraft"
+type = "required"
+versionRange = "${minecraft_version_range}"
+ordering = "NONE"
+side = "CLIENT"
+
+[[dependencies.${mod_id}]]
+modId = "httpdprovider"
+type = "required"
+versionRange = "[1.0,)"
+ordering = "NONE"
+side = "CLIENT"

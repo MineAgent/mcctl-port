@@ -5,6 +5,7 @@ package com.example.mcctl;
 
 import com.mojang.blaze3d.pipeline.RenderTarget;
 import com.mojang.blaze3d.platform.InputConstants;
+import com.mojang.blaze3d.platform.NativeImage;
 import com.mojang.blaze3d.platform.Window;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
@@ -13,24 +14,20 @@ import net.minecraft.client.Screenshot;
 import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.gui.screens.ChatScreen;
 import net.minecraft.client.gui.screens.Screen;
-import net.minecraft.client.input.CharacterEvent;
-import net.minecraft.client.input.KeyEvent;
-import net.minecraft.client.input.MouseButtonEvent;
-import net.minecraft.client.input.MouseButtonInfo;
 import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.client.player.LocalPlayer;
+import org.lwjgl.glfw.GLFW;
 
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.Locale;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Supplier;
+
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -41,7 +38,7 @@ import org.apache.logging.log4j.Logger;
  * mechanisms are used, exactly like the vanilla input pipeline:</p>
  *
  * <ul>
- *   <li>In game (no screen open): a key/mouse code is turned into a
+ *   <li>In game (no screen open): a key/mouse code is turned into an
  *       {@link InputConstants.Key} and fed to {@link KeyMapping}. {@code click()} feeds
  *       {@code consumeClick()}-driven actions (hotbar, inventory, drop, attack, use, ...) and
  *       {@code set(..., true/false)} feeds {@code isDown()}-driven actions (walking, sneaking,
@@ -49,6 +46,12 @@ import org.apache.logging.log4j.Logger;
  *   <li>With a screen open: events are forwarded to that {@link Screen} (so {@code E} closes the
  *       inventory, {@code esc} goes back one screen, mouse clicks hit buttons/slots).</li>
  * </ul>
+ *
+ * <p>Minecraft 1.21.1 uses GLFW for input and window handling. The cursor is the game's own
+ * {@link MouseHandler#xpos()}/{@link MouseHandler#ypos()}: {@code mouse goto} warps the real pointer
+ * with {@link GLFW#glfwSetCursorPos}, so no separate logical cursor is kept. That also means native
+ * Wayland displays cannot be warped (GLFW does not support it there); the position is still synced
+ * into {@code MouseHandler} so a click in the same request lands on the target.</p>
  */
 public final class McInputExecutor implements InputExecutor {
 	private static final Logger LOG = LogManager.getLogger("mcctl");
@@ -66,9 +69,6 @@ public final class McInputExecutor implements InputExecutor {
 	/** private MouseHandler#xpos / #ypos - synced after an absolute cursor move. */
 	private static Field cursorX;
 	private static Field cursorY;
-
-	/** mcctl's own cursor position, in window pixels (see {@link CursorTracker}). */
-	private static final CursorTracker CURSOR = new CursorTracker();
 
 	private static Minecraft mc() {
 		return Minecraft.getInstance();
@@ -90,27 +90,21 @@ public final class McInputExecutor implements InputExecutor {
 		}
 	}
 
-	private static MouseButtonEvent mouseEvent(int mouseCode) {
-		Minecraft minecraft = mc();
-		double x = 0.0;
-		double y = 0.0;
-		if (minecraft != null && minecraft.getWindow() != null) {
-			Window window = minecraft.getWindow();
-			x = CURSOR.scaledX(window);
-			y = CURSOR.scaledY(window);
-		}
-		return new MouseButtonEvent(x, y, new MouseButtonInfo(mouseCode, 0));
+	/** Window pixels to the GUI-scaled space {@link Screen} works in (same maths as MouseHandler). */
+	private static double scaledX(Window window, double x) {
+		return x * window.getGuiScaledWidth() / window.getScreenWidth();
 	}
 
-	/**
-	 * Builds the synthetic key event screens expect.
-	 *
-	 * <p>26.3 splits a {@code KeyEvent} into the scancode ({@code key()}, what {@code KeyMapping}
-	 * matches) and the layout key code ({@code shortcutKey()}, what {@code Screen} and
-	 * {@code EditBox} compare backspace/delete/arrow/tab against); both components are needed.</p>
-	 */
-	private static KeyEvent keyEvent(String canonicalKey) {
-		return new KeyEvent(GameKeys.code(canonicalKey), GameKeys.keycode(canonicalKey), 0);
+	private static double scaledY(Window window, double y) {
+		return y * window.getGuiScaledHeight() / window.getScreenHeight();
+	}
+
+	/** Tells the open screen that the cursor moved, so hover state follows a warp immediately. */
+	private static void dispatchMouseMoved(Minecraft minecraft, Window window, double x, double y) {
+		Screen screen = minecraft.screen;
+		if (screen != null) {
+			screen.mouseMoved(scaledX(window, x), scaledY(window, y));
+		}
 	}
 
 	/**
@@ -155,7 +149,7 @@ public final class McInputExecutor implements InputExecutor {
 	 *         call, nothing about the chat box is remembered between requests.
 	 */
 	private static boolean chatFocused(Minecraft minecraft) {
-		return minecraft.gui.screen() instanceof ChatScreen;
+		return minecraft.screen instanceof ChatScreen;
 	}
 
 	/** @return the focused text box of that screen, or {@code null} (chat box yes, anvil/sign/book no) */
@@ -163,21 +157,63 @@ public final class McInputExecutor implements InputExecutor {
 		return screen != null && screen.getFocused() instanceof EditBox box ? box : null;
 	}
 
+	// ------------------------------------------------------------ global keys
+
+	/**
+	 * Keys Minecraft 1.21.1's {@code KeyboardHandler} handles before screens and key bindings.
+	 *
+	 * <p>Fullscreen and screenshot honour the user's key bindings and also apply while a screen is
+	 * open, like vanilla. Hide-GUI (F1) and the debug overlay (F3) only apply in the world.</p>
+	 *
+	 * @return true when the key was consumed by the global handling
+	 */
+	private static boolean handleGlobalKey(Minecraft minecraft, int code) {
+		if (minecraft.options.keyFullscreen.matches(code, 0)) {
+			minecraft.getWindow().toggleFullScreen();
+			minecraft.options.fullscreen().set(minecraft.getWindow().isFullscreen());
+			return true;
+		}
+		if (minecraft.options.keyScreenshot.matches(code, 0)) {
+			Screenshot.grab(minecraft.gameDirectory, minecraft.getMainRenderTarget(),
+					minecraft.gui.getChat()::addMessage);
+			return true;
+		}
+		if (minecraft.screen != null) {
+			return false;
+		}
+		if (code == GLFW.GLFW_KEY_F1) {
+			minecraft.options.hideGui = !minecraft.options.hideGui;
+			return true;
+		}
+		if (code == Keys.F3) {
+			// F3 alone toggles the debug overlay; that logic lives in KeyboardHandler.
+			minecraft.getDebugOverlay().toggleOverlay();
+			return true;
+		}
+		return false;
+	}
+
+	/** @return true for keys handled by {@link #handleGlobalKey} (their release is swallowed too) */
+	private static boolean isGlobalKey(Minecraft minecraft, int code) {
+		return code == GLFW.GLFW_KEY_F1
+				|| code == Keys.F3
+				|| minecraft.options.keyFullscreen.matches(code, 0)
+				|| minecraft.options.keyScreenshot.matches(code, 0);
+	}
+
 	// ------------------------------------------------------------------ keys
 
 	@Override
 	public void keyDown(String canonicalKey) {
+		int code = Keys.code(canonicalKey);
 		onClientThread(() -> {
 			Minecraft minecraft = mc();
-			InputConstants.Key key = GameKeys.key(canonicalKey);
-
-			// Global keys (fullscreen, screenshot, friends) are handled before anything else,
-			// exactly like the vanilla KeyboardHandler does.
-			if (minecraft.handleGlobalKeyPress(key, false)) {
+			if (isGlobalKey(minecraft, code)) {
+				handleGlobalKey(minecraft, code);
 				return;
 			}
 
-			Screen screen = minecraft.gui.screen();
+			Screen screen = minecraft.screen;
 
 			// While the chat box is open the routing follows intent, and the chat box state is read
 			// fresh for every request (nothing is cached):
@@ -187,11 +223,11 @@ public final class McInputExecutor implements InputExecutor {
 			//   * editing keys (backspace, arrows, enter, ...) and esc -> stay in the chat box.
 			//   * everything else (WASD, space, ...) -> keep controlling the game while typing.
 			if (screen != null && chatFocused(minecraft)) {
-				if (Keys.isChatAction(canonicalKey)) {
-					screen.keyPressed(keyEvent(Keys.ESC));
-					screen = minecraft.gui.screen();
-				} else if (Keys.isTextEditing(canonicalKey) || Keys.ESC.equals(canonicalKey)) {
-					screen.keyPressed(keyEvent(canonicalKey));
+				if (Keys.isChatAction(code)) {
+					screen.keyPressed(Keys.ESC, 0, 0);
+					screen = minecraft.screen;
+				} else if (Keys.isTextEditing(code) || code == Keys.ESC) {
+					screen.keyPressed(code, 0, 0);
 					return;
 				} else {
 					screen = null;
@@ -199,40 +235,41 @@ public final class McInputExecutor implements InputExecutor {
 			}
 
 			if (screen != null) {
-				screen.keyPressed(keyEvent(canonicalKey));
+				screen.keyPressed(code, 0, 0);
 				return;
 			}
-			if (Keys.ESC.equals(canonicalKey)) {
+			if (code == Keys.ESC) {
 				minecraft.pauseGame(false);
 				return;
 			}
 
+			InputConstants.Key key = InputConstants.Type.KEYSYM.getOrCreate(code);
 			KeyMapping.click(key);
 			KeyMapping.set(key, true);
-
-			if (Keys.F3.equals(canonicalKey)) {
-				// F3 alone toggles the debug overlay; that logic lives in KeyboardHandler.
-				minecraft.debugEntries.toggleDebugOverlay();
-			}
 		});
 	}
 
 	@Override
 	public void keyUp(String canonicalKey) {
+		int code = Keys.code(canonicalKey);
 		onClientThread(() -> {
 			Minecraft minecraft = mc();
-			InputConstants.Key key = GameKeys.key(canonicalKey);
-			KeyMapping.set(key, false);
+			if (isGlobalKey(minecraft, code)) {
+				// The press was handled globally, so the release must not be forwarded.
+				return;
+			}
 
-			Screen screen = minecraft.gui.screen();
+			KeyMapping.set(InputConstants.Type.KEYSYM.getOrCreate(code), false);
+
+			Screen screen = minecraft.screen;
 			if (screen == null) {
 				return;
 			}
-			if (chatFocused(minecraft) && !Keys.isTextEditing(canonicalKey) && !Keys.ESC.equals(canonicalKey)) {
+			if (chatFocused(minecraft) && !Keys.isTextEditing(code) && code != Keys.ESC) {
 				// The press went to the game (movement keys and friends), so the release must too.
 				return;
 			}
-			screen.keyReleased(keyEvent(canonicalKey));
+			screen.keyReleased(code, 0, 0);
 		});
 	}
 
@@ -249,15 +286,17 @@ public final class McInputExecutor implements InputExecutor {
 				return "nothing to type";
 			}
 
-			Screen screen = minecraft.gui.screen();
+			Screen screen = minecraft.screen;
 			if (focusedTextBox(screen) == null) {
 				return NO_TEXT_BOX;
 			}
 
+			// 1.21.1's charTyped(char, int) only has a UTF-16 unit to work with, exactly like the
+			// vanilla GLFW char callback; code points outside the BMP are truncated the same way.
 			for (int i = 0; i < text.length(); ) {
 				int codepoint = text.codePointAt(i);
 				i += Character.charCount(codepoint);
-				screen.charTyped(new CharacterEvent(codepoint));
+				screen.charTyped((char) codepoint, 0);
 			}
 			return null;
 		}, TYPE_TIMEOUT_MS);
@@ -271,12 +310,12 @@ public final class McInputExecutor implements InputExecutor {
 				return "Minecraft client is not running";
 			}
 
-			Screen screen = minecraft.gui.screen();
+			Screen screen = minecraft.screen;
 			if (focusedTextBox(screen) == null) {
 				return NO_TEXT_BOX;
 			}
 
-			screen.keyPressed(keyEvent(Keys.ENTER));
+			screen.keyPressed(Keys.ENTER, 0, 0);
 			return null;
 		}, TYPE_TIMEOUT_MS);
 	}
@@ -288,14 +327,16 @@ public final class McInputExecutor implements InputExecutor {
 		int button = Keys.mouseButton(canonicalButton);
 		onClientThread(() -> {
 			Minecraft minecraft = mc();
-			InputConstants.Key key = GameKeys.mouse(button);
-			int mouseCode = key.getValue();
-			Screen screen = minecraft.gui.screen();
+			Screen screen = minecraft.screen;
 			if (screen != null && !chatFocused(minecraft)) {
-				CURSOR.update(minecraft);
-				screen.mouseClicked(mouseEvent(mouseCode), false);
+				Window window = minecraft.getWindow();
+				MouseHandler mouse = minecraft.mouseHandler;
+				if (window != null && mouse != null) {
+					screen.mouseClicked(scaledX(window, mouse.xpos()), scaledY(window, mouse.ypos()), button);
+				}
 				return;
 			}
+			InputConstants.Key key = InputConstants.Type.MOUSE.getOrCreate(button);
 			// The window usually does not have focus while the game is driven from a terminal, so
 			// the game may not consider the mouse grabbed. Mark the hold so MinecraftMixin can keep
 			// Minecraft#continueAttack running (survival block breaking needs it).
@@ -312,18 +353,20 @@ public final class McInputExecutor implements InputExecutor {
 		int button = Keys.mouseButton(canonicalButton);
 		onClientThread(() -> {
 			Minecraft minecraft = mc();
-			InputConstants.Key key = GameKeys.mouse(button);
-			int mouseCode = key.getValue();
+			InputConstants.Key key = InputConstants.Type.MOUSE.getOrCreate(button);
 			if (button == 0) {
 				// Cleared even when the release is forwarded to a screen: the hold is over either way.
 				SyntheticInput.setAttackHeld(false);
 			}
 			KeyMapping.set(key, false);
 
-			Screen screen = minecraft.gui.screen();
+			Screen screen = minecraft.screen;
 			if (screen != null && !chatFocused(minecraft)) {
-				CURSOR.update(minecraft);
-				screen.mouseReleased(mouseEvent(mouseCode));
+				Window window = minecraft.getWindow();
+				MouseHandler mouse = minecraft.mouseHandler;
+				if (window != null && mouse != null) {
+					screen.mouseReleased(scaledX(window, mouse.xpos()), scaledY(window, mouse.ypos()), button);
+				}
 			}
 		});
 	}
@@ -334,23 +377,21 @@ public final class McInputExecutor implements InputExecutor {
 	public void mouseMove(int dx, int dy) {
 		onClientThread(() -> {
 			Minecraft minecraft = mc();
-			Screen screen = minecraft.gui.screen();
+			Screen screen = minecraft.screen;
 
 			if (screen != null && !chatFocused(minecraft) && minecraft.getWindow() != null
 					&& minecraft.mouseHandler != null && !minecraft.mouseHandler.isMouseGrabbed()) {
-				// GUI: move the logical cursor and keep the game's tracked position in step. The
-				// window backend only reports a warped position back on the next event poll - and
+				// GUI: move the real cursor and keep the tracked position in step. GLFW only feeds
+				// the new position back through the cursor callback on the next glfwPollEvents - and
 				// under Xwayland a warp often produces no callback at all - so without the sync the
 				// deltas would not accumulate and a following click would use the old spot.
 				Window window = minecraft.getWindow();
 				MouseHandler mouse = minecraft.mouseHandler;
-				CURSOR.update(minecraft);
-				int px = clamp((int) Math.round(CURSOR.x()) + dx, 0, Math.max(window.getScreenWidth() - 1, 0));
-				int py = clamp((int) Math.round(CURSOR.y()) + dy, 0, Math.max(window.getScreenHeight() - 1, 0));
-				CURSOR.set(window, px, py);
-				WindowCompat.warpCursor(window, px, py);
+				int px = clamp((int) Math.round(mouse.xpos()) + dx, 0, Math.max(window.getScreenWidth() - 1, 0));
+				int py = clamp((int) Math.round(mouse.ypos()) + dy, 0, Math.max(window.getScreenHeight() - 1, 0));
+				GLFW.glfwSetCursorPos(window.getWindow(), px, py);
 				syncCursorPos(mouse, px, py);
-				CURSOR.dispatchMouseMoved(screen, window);
+				dispatchMouseMoved(minecraft, window, px, py);
 				return;
 			}
 
@@ -365,10 +406,8 @@ public final class McInputExecutor implements InputExecutor {
 			factor = factor * factor * factor * 8.0;
 			double yaw = dx * factor;
 			double pitch = dy * factor;
-			if (minecraft.options.invertMouseX().get()) {
-				yaw = -yaw;
-			}
-			if (minecraft.options.invertMouseY().get()) {
+			// 1.21.1 has no horizontal invert option; only Y can be inverted.
+			if (minecraft.options.invertYMouse().get()) {
 				pitch = -pitch;
 			}
 			player.turn(yaw, pitch);
@@ -395,7 +434,7 @@ public final class McInputExecutor implements InputExecutor {
 				return;
 			}
 			MouseHandler mouse = minecraft.mouseHandler;
-			if (minecraft.gui.screen() == null) {
+			if (minecraft.screen == null) {
 				LOG.debug("mouse goto ignored: no screen open, the world has no free cursor");
 				return;
 			}
@@ -403,14 +442,12 @@ public final class McInputExecutor implements InputExecutor {
 			Window window = minecraft.getWindow();
 			int px = clamp(x, 0, Math.max(window.getScreenWidth() - 1, 0));
 			int py = clamp(y, 0, Math.max(window.getScreenHeight() - 1, 0));
-			CURSOR.update(minecraft);
-			CURSOR.set(window, px, py);
-			WindowCompat.warpCursor(window, px, py);
-			// The backend only reports the new position back through the cursor callback, which
-			// runs on the next event poll, so a click in the same request would still use the old
-			// spot. Mirror MouseHandler#releaseMouse (it patches xpos/ypos right after the warp).
+			GLFW.glfwSetCursorPos(window.getWindow(), px, py);
+			// GLFW only reports the new position back through the cursor callback, which runs on the
+			// next glfwPollEvents, so a click in the same request would still use the old spot.
+			// Mirror MouseHandler#releaseMouse (it patches xpos/ypos right after glfwSetCursorPos).
 			syncCursorPos(mouse, px, py);
-			CURSOR.dispatchMouseMoved(minecraft.gui.screen(), window);
+			dispatchMouseMoved(minecraft, window, px, py);
 		});
 	}
 
@@ -458,13 +495,19 @@ public final class McInputExecutor implements InputExecutor {
 			throw new IllegalStateException("the client is still starting up");
 		}
 
-		Screen screen = minecraft.gui.screen();
-		CURSOR.update(minecraft);
+		Screen screen = minecraft.screen;
 
+		// Exactly the five lines the Fabric 2.0.0 build reports (光标/缩放/窗口/GUI/界面), read fresh
+		// on every request. There is deliberately no "grabbed" line: the feature set is defined in
+		// terms of what mcctl can do, and a mouse-grab flag would invite blaming input failures on it.
+		//
+		// The position is the game's own MouseHandler#xpos/ypos. GLFW stops delivering motion while
+		// the pointer is outside the window, so the value can be stale there; that is a backend
+		// limitation of 1.21.1, not an extra field (mouse goto re-seats the position when needed).
 		return new StringBuilder()
-				.append("光标：").append(decimal(CURSOR.x())).append(' ').append(decimal(CURSOR.y())).append('\n')
-				.append("缩放：").append(decimal(CURSOR.scaledX(window))).append(' ')
-				.append(decimal(CURSOR.scaledY(window))).append('\n')
+				.append("光标：").append(decimal(mouse.xpos())).append(' ').append(decimal(mouse.ypos())).append('\n')
+				.append("缩放：").append(decimal(scaledX(window, mouse.xpos()))).append(' ')
+				.append(decimal(scaledY(window, mouse.ypos()))).append('\n')
 				.append("窗口：").append(window.getScreenWidth()).append('x').append(window.getScreenHeight()).append('\n')
 				.append("GUI：").append(window.getGuiScaledWidth()).append('x')
 				.append(window.getGuiScaledHeight()).append('\n')
@@ -491,8 +534,8 @@ public final class McInputExecutor implements InputExecutor {
 			cursorX.setDouble(mouse, x);
 			cursorY.setDouble(mouse, y);
 		} catch (ReflectiveOperationException | RuntimeException e) {
-			// Not fatal: the logical cursor still moved, so mcctl's own reads and synthetic events
-			// are correct; only the game's internal hover state may lag behind.
+			// Not fatal: the real cursor still moved, only a click in the same request might use the
+			// previous position (put a small delay in front of the click then).
 			LOG.debug("could not sync the tracked cursor position", e);
 		}
 	}
@@ -501,11 +544,13 @@ public final class McInputExecutor implements InputExecutor {
 	public void mouseScroll(double amount) {
 		onClientThread(() -> {
 			Minecraft minecraft = mc();
-			Screen screen = minecraft.gui.screen();
-			if (screen != null && !chatFocused(minecraft) && minecraft.getWindow() != null) {
-				CURSOR.update(minecraft);
+			Screen screen = minecraft.screen;
+			if (screen != null && !chatFocused(minecraft)) {
 				Window window = minecraft.getWindow();
-				screen.mouseScrolled(CURSOR.scaledX(window), CURSOR.scaledY(window), 0.0, amount);
+				MouseHandler mouse = minecraft.mouseHandler;
+				if (window != null && mouse != null) {
+					screen.mouseScrolled(scaledX(window, mouse.xpos()), scaledY(window, mouse.ypos()), 0.0, amount);
+				}
 				return;
 			}
 			try {
@@ -514,7 +559,7 @@ public final class McInputExecutor implements InputExecutor {
 							long.class, double.class, double.class);
 					onScroll.setAccessible(true);
 				}
-				onScroll.invoke(minecraft.mouseHandler, minecraft.getWindow().handle(), 0.0, amount);
+				onScroll.invoke(minecraft.mouseHandler, minecraft.getWindow().getWindow(), 0.0, amount);
 			} catch (ReflectiveOperationException | RuntimeException e) {
 				LOG.debug("mouse wheel is unavailable in this Minecraft build", e);
 			}
@@ -553,32 +598,15 @@ public final class McInputExecutor implements InputExecutor {
 		CompletableFuture<byte[]> result = new CompletableFuture<>();
 		onClientThread(() -> {
 			try {
-				// Same readback vanilla uses for F2, but we encode into a temporary file so the
-				// HTTP thread can hand the PNG straight back to the caller.
-				RenderTarget target = minecraft.gameRenderer.mainRenderTarget();
-				Screenshot.takeScreenshot(target, image -> {
-					Path temp = null;
-					try {
-						temp = Files.createTempFile("mcctl-screenshot-", ".png");
-						image.writeToFile(temp);
-						result.complete(Files.readAllBytes(temp));
-					} catch (Throwable t) {
-						result.completeExceptionally(t);
-					} finally {
-						try {
-							image.close();
-						} catch (Throwable ignored) {
-							// nothing we can do about it
-						}
-						if (temp != null) {
-							try {
-								Files.deleteIfExists(temp);
-							} catch (IOException ignored) {
-								// leave the temp file behind rather than failing the request
-							}
-						}
-					}
-				});
+				// Same readback vanilla uses for F2. In 1.21.1 takeScreenshot returns the image
+				// directly, so the PNG can be encoded in memory - no temporary file needed.
+				RenderTarget target = minecraft.getMainRenderTarget();
+				NativeImage image = Screenshot.takeScreenshot(target);
+				try {
+					result.complete(image.asByteArray());
+				} finally {
+					image.close();
+				}
 			} catch (Throwable t) {
 				result.completeExceptionally(t);
 			}

@@ -12,7 +12,7 @@ public final class Help {
 
 	public static String text() {
 		return """
-				mcctl — Minecraft 客户端远程控制 (Fabric, Minecraft 26.3)
+				mcctl — Minecraft 客户端远程控制 (NeoForge, Minecraft 1.21.1)
 				============================================================
 				挂载地址: http://127.0.0.1:3420/ctl
 				HTTP 服务由 MGHttpdProvider 提供, 它把各模组挂在 3420 端口的不同前缀下;
@@ -110,19 +110,21 @@ public final class Help {
 				/ctl/prtsc 与游戏内 F2 用同一套取帧逻辑, 截的是当前帧, 不会写入 screenshots 目录
 				/ctl/mouse 每行 "<字段>：<值>": 光标 = 窗口像素坐标 (与截图、mouse move 的位移同一坐标系),
 				       缩放 = GUI 缩放坐标, 窗口/GUI = 尺寸, 界面 = 当前界面类名
-				       光标 是 mcctl 维护的逻辑光标: 界面开着时 mouse goto / mouse move 直接修改它,
-				       mouse left/right/mid 也用它的坐标, 所以 X11 和 Wayland 的读回与点击结果一致
-				       物理指针在 X11 一定会跟着 goto 移动; 原生 Wayland 下由合成器决定
-				       (支持 wp_pointer_warp_v1 且指针已在窗口内/窗口有焦点时会移动; 否则只有
-				       逻辑光标移动, 点击仍然落在 mouse goto 指定的位置)
-				世界里光标被窗口后端收走, 停在窗口中心, 此时位置没有意义;
-				只有界面开着时 mouse goto 才生效 (它会同步游戏记录的光标位置, 同一请求里紧接着
-				mouse left 也能点中); 世界里 mouse goto 不生效与窗口焦点无关
+				       没有额外的状态字段; 失败请按 HTTP 状态码和正文判断, 不要凭某个字段猜
+				       光标 就是游戏自己记录的位置 (MouseHandler#xpos/ypos); 指针移出窗口后该值
+				       可能停在窗口内最后位置, 需要时用 mouse goto 重新定位
+				       mouse goto 会真的移动物理指针 (X11/Xwayland), 并同步游戏记录的位置,
+				       同一请求里紧接着的 mouse left 就用新位置
+				       原生 Wayland 下 GLFW 不支持移动指针: 位置照常同步、点击仍落在 mouse goto 的坐标,
+				       只是物理指针不动
+				世界里光标被窗口收走, 停在窗口中心, 此时位置没有意义;
+				只有界面开着时 mouse goto 才生效, 与窗口是否有焦点无关
 				长按左键破坏方块与窗口焦点无关: 窗口没有焦点时 mouse left <时长> 一样会持续破坏
 				(时长要大于该方块的破坏时间)
 				手点 GUI 只是兜底: 界面按钮优先 TAB/ENTER, 格子操作优先 /craft /furnace /chest /inventory
 				玩家信息(坐标/方位/背包)在另一个模组 AdvancedInfoFetcher 下: GET http://127.0.0.1:3420/aif/info
 				F3 单独按可切换调试信息; F3+其他键 (如 F3+G) 的组合暂不支持
+				F1 隐藏 GUI、F2 截图 (按原版写入 screenshots 目录)、F11 全屏与原版一致
 				按键注入在主线程(渲染线程)执行, 不会抢占真实键鼠输入
 				""";
 	}

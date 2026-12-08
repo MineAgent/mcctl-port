@@ -23,6 +23,14 @@ import java.util.List;
  * Compile the Minecraft-free classes together with this file (and MGHttpdProvider's API jar) and
  * run it; it exercises the parser, then mounts mcctl's endpoints at {@code /ctl} on the real
  * 127.0.0.1:3420 server with a fake executor that logs the input it would deliver to the game.
+ *
+ * <pre>
+ * javac --release 21 -encoding UTF-8 -d /tmp/mcctl-verify \
+ *   -cp libs/httpdprovider-1.2.1.jar:/path/to/log4j-api.jar \
+ *   src/main/java/com/example/mcctl/{Action,CommandException,CommandParser,CommandRunner,ControlEndpoint,InputExecutor,Keys}.java \
+ *   src/main/java/com/example/httpd/{PathHandler,HttpdProvider}.java tools/VerifyServer.java
+ * java -cp "/tmp/mcctl-verify:libs/httpdprovider-1.2.1.jar:/path/to/log4j-api.jar" VerifyServer
+ * </pre>
  */
 public final class VerifyServer {
 
